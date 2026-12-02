@@ -358,9 +358,7 @@ def test_load_result_exposes_failure_count_and_paths(bundled_dir: Path, user_dir
 # --- be exact in this one case.
 
 
-def test_a_file_failing_only_build_profiles_own_validation_is_a_failure_not_a_crash(
-    bundled_dir: Path, user_dir: Path
-) -> None:
+def test_a_file_failing_only_build_profiles_own_validation_is_a_failure_not_a_crash(bundled_dir: Path, user_dir: Path) -> None:
     user_dir.mkdir(parents=True)
     _write_profile(bundled_dir, "good.yaml", name="Good", match_substring="good")
     _write_profile(
