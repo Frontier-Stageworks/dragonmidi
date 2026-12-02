@@ -20,10 +20,18 @@ block_cipher = None
 # without this, the build succeeds but the frozen app fails at runtime with
 # "No module named 'dragonmidi'".
 REPO_ROOT = os.path.join(SPECPATH, "..")
+# frontier_control_core (docs/high-level-design.md's Frontier Control Core
+# integration) is the same kind of editable sibling-repo install, for the
+# same reason - needed only for a local/dev build against the editable
+# path; a CI/release build pins a tagged VCS install instead
+# (docs/repository-structure.md's own distribution-mechanism split in
+# ~/github/control-core), which PyInstaller's static analysis finds in
+# site-packages normally, with no pathex entry needed.
+CONTROL_CORE_SRC = os.path.join(SPECPATH, "..", "..", "control-core", "src")
 
 a = Analysis(
     ['pyinstaller_entry.py'],
-    pathex=[REPO_ROOT],
+    pathex=[REPO_ROOT, CONTROL_CORE_SRC],
     binaries=[],
     datas=[
         (os.path.join(REPO_ROOT, 'assets/dragonmidi.png'), '.'),
