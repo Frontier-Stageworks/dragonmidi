@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+from frontier_control_core.identity.controller_profile import ControlsConfig, ControlsConfigError
+
 from .active_controller import ActiveController
 from .controller_profile import ControllerProfile
 from .events import KeyCombo, MidiEvent, OscMessage, WebSocketCommand
@@ -56,35 +58,13 @@ class _AxisTarget:
     max_value: float
 
 
-class ControlsConfigError(ValueError):
-    """Raised when a Controller Profile config file's `controls:` block is invalid.
-
-    @spec MAP-CONFIG-006, MAP-CONFIG-007
-    """
-
-
-@dataclass(frozen=True)
-class ControlsConfig:
-    """The parsed `controls:` block of a Controller Profile config file
-    (`docs/llds/static-mapping.md § Controller Profile Config Schema`).
-
-    @spec MAP-CONFIG-002
-    """
-
-    faders: tuple[int, ...]
-    knobs: tuple[int, ...]
-    mutes: tuple[int, ...]
-    solos: tuple[int, ...]
-    transport: Mapping[str, int]
-    jog_wheel: int | None
-    # Record/Select (Phase 1.6.1, @spec MAP-CONFIG-010): per-channel, like
-    # knobs/mutes/solos - independently sized, may be empty. Deliberately
-    # NOT consumed by build_opinionated_map()/_fader_entries()-style helpers
-    # below - see build_bank_membership()'s record_to_fader/select_to_fader
-    # docstring for why they stay outside bank_fader_key()'s dispatch gate
-    # (MAP-BANK-006).
-    records: tuple[int, ...] = ()
-    selects: tuple[int, ...] = ()
+# ControlsConfig/ControlsConfigError now live in
+# frontier_control_core.identity.controller_profile (imported above) — the
+# one necessary edit Frontier Control Core's Phase 1 integration makes to
+# this file (~/github/control-core/docs/implementation-plan-phase-1.md
+# Step 7); both shapes were field-identical, confirmed by direct
+# comparison, so this is a type-source change, not a logic change.
+# build_profile() below, and everything downstream of it, is unchanged.
 
 
 @dataclass(frozen=True)

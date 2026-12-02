@@ -347,3 +347,30 @@ def test_load_result_exposes_failure_count_and_paths(bundled_dir: Path, user_dir
     result = load_controller_profiles(bundled_dir=bundled_dir, user_dir=user_dir)
     assert len(result.failures) == 2
     assert {f.path for f in result.failures} == {bad1, bad2}
+
+
+# --- Frontier Control Core integration (2026-12-02): a file that passes the
+# --- shared loader's generic schema validation but fails build_profile()'s
+# --- own cross-field check (has_jog_wheel=True with no jog_wheel CC) must
+# --- still become a LoadFailure for that one profile, not a crash that
+# --- blocks every other profile from loading - see
+# --- controller_profile_loader.py's module docstring for why its path can't
+# --- be exact in this one case.
+
+
+def test_a_file_failing_only_build_profiles_own_validation_is_a_failure_not_a_crash(
+    bundled_dir: Path, user_dir: Path
+) -> None:
+    user_dir.mkdir(parents=True)
+    _write_profile(bundled_dir, "good.yaml", name="Good", match_substring="good")
+    _write_profile(
+        bundled_dir,
+        "bad.yaml",
+        name="NoJogWheel",
+        match_substring="nojogwheel",
+        has_jog_wheel=True,  # declares a jog wheel...
+        controls={**_DEFAULT_CONTROLS, "jog_wheel": None},  # ...but none is configured
+    )
+    result = load_controller_profiles(bundled_dir=bundled_dir, user_dir=user_dir)
+    assert {p.name for p in result.profiles} == {"Good"}
+    assert len(result.failures) == 1

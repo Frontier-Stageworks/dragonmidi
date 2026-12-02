@@ -2,21 +2,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+# MidiEvent now lives in frontier_control_core.device.events — re-exported
+# here so existing `dragonmidi.events` imports keep working unchanged.
+# OscMessage/KeyCombo/WebSocketCommand below are Dragonframe-specific
+# output shapes, out of Control Core's scope, and stay local.
+from frontier_control_core.device.events import MidiEvent
 
-@dataclass(frozen=True)
-class MidiEvent:
-    """A normalized MIDI event, independent of the underlying MIDI library.
-
-    @spec MIDI-EVT-001
-    """
-
-    type: str
-    channel: int | None
-    number: int | None
-    raw_value: int
-    normalized: float
-    is_press: bool
-    is_release: bool
+__all__ = ["MidiEvent", "OscMessage", "KeyCombo", "WebSocketCommand"]
 
 
 @dataclass(frozen=True)
