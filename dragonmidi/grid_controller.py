@@ -4,64 +4,64 @@ settled `GridTopology`, satisfying the same `ActiveController` shape
 `ControllerProfile` does, without being a `ControllerProfile` instance - Grid's
 shape is discovered at runtime, not declared in a YAML file.
 
-Construction fails closed (`GridControllerBuildOutcome`): a multi-row topology,
-or any raw-MIDI-address collision between two recognized elements, aborts
-construction entirely rather than producing a partial or best-guess controller.
-As of Phase 1.3, any number of recognized VSN1 modules is supported - VSN1's
-buttons number globally across every VSN1 present and its jog/jog-button carry
-a VSN1-instance ordinal, the same generalization PBF4's faders/pots/buttons
-already had (docs/llds/intech-grid.md § Module Definitions).
+**Phase 3 (Grid consolidation): thinned.** Every hardware fact — topology
+walk order, per-role/per-module numbering, the addressing formula, the
+raw-address table, collision detection — now lives in
+`frontier_control_core.grid.resolution.build_grid_elements()`
+(`~/github/control-core`, `docs/llds/grid.md`). This module keeps exactly
+what stays DragonMIDI-local per that LLD's §Architectural Boundary: the
+Mapping-Engine-coupled `GridRuntimeController` shape, its Bank-pairing into
+`knob_to_fader`/`mute_to_fader` (reusing `mapping.py`'s existing
+parameterized entry-builders, unchanged), `opinionated_map` population,
+and the display-text (`control_names`) this LLD's own UI relies on.
+Construction still fails closed: a multi-row topology, or any raw-MIDI-
+address collision, aborts construction entirely rather than producing a
+partial or best-guess controller.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
-from typing import NamedTuple
+from dataclasses import dataclass
+
+from frontier_control_core.grid.resolution import (
+    AddressCollision,
+    GridElements,
+    ModuleRef,
+    UnsupportedTopology,
+    build_grid_elements,
+)
+from frontier_control_core.grid.resolution import resolve_grid_event as _shared_resolve_grid_event
+from frontier_control_core.grid.topology import GridTopology
 
 from .events import MidiEvent
-from .grid_modules import GridElement, ModuleType, definition_for_type
-from .grid_topology import GridTopology, normalize_linear_order, validate_single_row
 from .mapping import ControlsConfig, _MapEntry, _fader_entries, build_bank_membership
 from .name_matching import fuzzy_contains
 
 _Key = tuple[str, "int | None"]
 
 # Corrected against real hardware (2026-11-04): a real Grid's CoreMIDI port
-# name is simply "Grid" (the device's bare USB product string), not the
-# "Intech Grid MIDI" per-interface descriptor string this project's source
-# research had assumed would be exposed - "intechgridmidi" never matches
-# normalized "grid" since it's the longer string. "grid" matches both the
-# real bare name and, were a future firmware/platform ever to expose the
-# fuller decorated name instead, that too ("grid" is a substring of
-# "intechgridmidi").
+# name is simply "Grid" (the device's bare USB product string).
 GRID_MIDI_MATCH_SUBSTRING = "grid"
 GRID_PROFILE_NAME = "Intech Grid"
 
+# One VSN1 module contributes exactly this many buttons - used only to
+# recover a per-module local button number for display text from the
+# global `grid_vsn1_button` index.
+_VSN1_BUTTONS_PER_MODULE = 12
 
-# --- Construction outcomes (fail-closed, no partial results) ---
-
-
-@dataclass(frozen=True)
-class UnsupportedTopology:
-    reason: str
-
-
-@dataclass(frozen=True)
-class AddressCollision:
-    raw_key: _Key
-    first_logical_key: _Key
-    second_logical_key: _Key
-
-
-class ModuleRef(NamedTuple):
-    """Which physical module a logical key came from (Phase 1.3, additive -
-    @spec GRID-CTRL-012). `ordinal` is the module's 1-based normalized
-    left-to-right rank among *recognized* modules only; `module_type` is its
-    `ModuleType.value` ("PBF4"/"VSN1")."""
-
-    ordinal: int
-    module_type: str
+__all__ = [
+    "GRID_MIDI_MATCH_SUBSTRING",
+    "GRID_PROFILE_NAME",
+    "UnsupportedTopology",
+    "AddressCollision",
+    "ModuleRef",
+    "GridRuntimeController",
+    "Ready",
+    "build_grid_controller",
+    "resolve_grid_event",
+    "route_midi_event",
+]
 
 
 class GridRuntimeController:
@@ -87,7 +87,7 @@ class GridRuntimeController:
         opinionated_map: Mapping[_Key, _MapEntry],
         control_names: Mapping[_Key, str],
         address_table: Mapping[_Key, _Key],
-        topology: GridTopology,
+        topology: GridTopology | None = None,
         knob_to_fader: Mapping[_Key, _Key] | None = None,
         mute_to_fader: Mapping[_Key, _Key] | None = None,
         module_shape: tuple[str, ...] = (),
@@ -97,25 +97,14 @@ class GridRuntimeController:
         self.bank_count = bank_count
         self.bank_fader_keys = bank_fader_keys
         self.fader_keys = fader_keys
-        # Phase 1.3, additive (@spec GRID-CTRL-012, GRID-CTRL-013): read by
-        # docs/llds/named-controller.md's shape-based matching (`module_shape`)
-        # and docs/llds/app-ui.md's module-tier Control Grouping
-        # (`control_module`/`module_count`). Neither affects address_table
-        # resolution or existing logical-key numbering.
         self.module_shape = module_shape
         self.control_module: dict[_Key, ModuleRef] = dict(control_module or {})
         self.module_count = len(module_shape)
-        # PBF4's Rotary (potentiometer) and Button elements, Phase 1.2 - populated
-        # exactly like a Korg profile's Knob/Mute, since PBF4's pot/button share
-        # their channel's fader's own numeric index within and across modules
-        # (docs/llds/intech-grid.md § Module Definitions; see build_grid_controller's
-        # `knob_to_fader`/`mute_to_fader` construction). Empty for a VSN1-only
-        # topology, same as before Phase 1.2.
         self.knob_to_fader: dict[_Key, _Key] = dict(knob_to_fader or {})
         self.mute_to_fader: dict[_Key, _Key] = dict(mute_to_fader or {})
         self.fader_to_knob: dict[_Key, _Key] = {fader_key: knob_key for knob_key, fader_key in self.knob_to_fader.items()}
-        # Record/Select have no Grid equivalent (Phase 1.6.1, @spec MAP-BANK-011) -
-        # always empty, satisfying the ActiveController Protocol structurally.
+        # Record/Select have no Grid equivalent - always empty, satisfying
+        # the ActiveController Protocol structurally.
         self.record_to_fader: dict[_Key, _Key] = {}
         self.select_to_fader: dict[_Key, _Key] = {}
         self.opinionated_map = opinionated_map
@@ -139,171 +128,99 @@ class Ready:
     controller: GridRuntimeController
 
 
-# --- Logical-control role -> key-tag mapping, by module type ---
-
-_PBF4_ROLE_TAGS = {"fader": "grid_fader", "potentiometer": "grid_pbf4_pot", "button": "grid_pbf4_button"}
-_VSN1_ROLE_TAGS = {"button": "grid_vsn1_button", "endless": "grid_vsn1_jog", "jog_button": "grid_vsn1_jog_button"}
-
-# One VSN1 module contributes exactly this many buttons (its 12 button-role
-# elements - index 0-7 then 9-12) - used only to recover a per-module local
-# button number for display text from the global `grid_vsn1_button` index
-# (Phase 1.3; the global index itself remains the logical identity).
-_VSN1_BUTTONS_PER_MODULE = 12
-
-# Phase 1.3: jog/jog-button are no longer singular `(tag, None)` keys - with
-# more than one recognized VSN1 that would alias every module's jog onto the
-# same logical identity. Each now carries its VSN1-instance ordinal (1-based,
-# left-to-right among VSN1 modules only); a lone VSN1 still gets ordinal `1`,
-# identical in every way that matters to the old `None` (nothing is persisted
-# under either shape today - docs/llds/intech-grid.md § Persistence).
-_VSN1_JOG_LABELS = {"grid_vsn1_jog": "Jog", "grid_vsn1_jog_button": "Jog Push"}
-
-
-def _raw_key_for(module_x: int, module_y: int, page: int, element: GridElement) -> _Key:
-    """Grid's own documented factory-default ("MIDI Auto") formula, using raw
-    (un-normalized) module coordinates - never the normalized left-to-right
-    rank. Source: `grid-fw/common/src/lua/simplemidi.lua` (GPL-3.0-only,
-    independently reimplemented).
-
-    `jog_button` shares the endless element's index on real VSN1 hardware
-    (confirmed 2026-11-04) - pressing it straight down sends Note On/Off on
-    the same raw number turning it sends CC on, disambiguated here purely by
-    message type exactly like every other button role.
-
-    @spec GRID-MIDI-001, GRID-MIDI-002, GRID-CTRL-010
-    """
-    number = (32 + module_x * 16 + element.index) % 128
-    msg_type = "note" if element.role in ("button", "jog_button") else "cc"
-    return (msg_type, number)
+def _build_control_names(elements: GridElements) -> dict[_Key, str]:
+    """Reconstructs the exact same display text the pre-consolidation,
+    inline version of this walk produced ("Grid Fader 3", "VSN1 #2 Button
+    7", ...), now from the shared package's already-computed element
+    lists rather than from a local topology walk."""
+    recognized_vsn1_count = len(elements.vsn1_jog_keys)
+    names: dict[_Key, str] = {}
+    for key in elements.fader_keys:
+        names[key] = f"Grid Fader {key[1]}"
+    for key in elements.pot_keys:
+        names[key] = f"Grid Pot {key[1]}"
+    for key in elements.pbf4_button_keys:
+        names[key] = f"Grid PBF4 Button {key[1]}"
+    for key in elements.vsn1_button_keys:
+        index = key[1]
+        local_index = ((index - 1) % _VSN1_BUTTONS_PER_MODULE) + 1
+        vsn1_ordinal = ((index - 1) // _VSN1_BUTTONS_PER_MODULE) + 1
+        names[key] = f"VSN1 Button {local_index}" if recognized_vsn1_count == 1 else f"VSN1 #{vsn1_ordinal} Button {local_index}"
+    for key in elements.vsn1_jog_keys:
+        vsn1_ordinal = key[1]
+        names[key] = "VSN1 Jog" if recognized_vsn1_count == 1 else f"VSN1 #{vsn1_ordinal} Jog"
+    for key in elements.vsn1_jog_button_keys:
+        vsn1_ordinal = key[1]
+        names[key] = "VSN1 Jog Push" if recognized_vsn1_count == 1 else f"VSN1 #{vsn1_ordinal} Jog Push"
+    return names
 
 
 def build_grid_controller(topology: GridTopology) -> "Ready | UnsupportedTopology | AddressCollision":
     """@spec GRID-CTRL-001 through GRID-CTRL-005, GRID-CTRL-009, GRID-CTRL-012,
-    GRID-CTRL-013, GRID-TOPO-010, GRID-TOPO-011"""
-    if not validate_single_row(topology):
-        return UnsupportedTopology("modules span more than one row (y coordinate)")
+    GRID-CTRL-013, GRID-TOPO-010, GRID-TOPO-011
 
-    # Phase 1.3: any number of recognized VSN1 modules is supported - the
-    # former "at most one" rejection is removed; global VSN1 numbering below
-    # removes the logical-identity-aliasing risk it existed to prevent.
-    recognized_vsn1_count = sum(1 for m in topology.modules if m.module_type is ModuleType.VSN1)
+    Delegates every hardware fact to `frontier_control_core.grid.
+    resolution.build_grid_elements()`; `_controller_from_elements()` is the
+    Mapping-Engine-shaped enrichment layered on top (Bank-pairing,
+    `opinionated_map`, display text). Split out so `GridLifecycle` (below)
+    can reuse the enrichment step directly against the `GridElements` the
+    shared `grid.lifecycle.GridLifecycle` already computed, without
+    re-deriving it from the topology a second time.
+    """
+    outcome = build_grid_elements(topology)
+    if isinstance(outcome, (UnsupportedTopology, AddressCollision)):
+        return outcome
+    return Ready(controller=_controller_from_elements(outcome.elements, topology))
 
-    ordered = normalize_linear_order(topology.modules)
 
-    control_names: dict[_Key, str] = {}
-    address_table: dict[_Key, _Key] = {}
-    control_module: dict[_Key, ModuleRef] = {}
-    module_shape: list[str] = []
-    fader_raw_ccs: list[int] = []  # synthetic "CC numbers" (logical indices) fed to build_bank_membership
-    counters = {"grid_fader": 0, "grid_pbf4_pot": 0, "grid_pbf4_button": 0, "grid_vsn1_button": 0}
-    recognized_module_ordinal = 0
-    vsn1_ordinal = 0
-
-    def _record(raw_key: _Key, logical_key: _Key) -> AddressCollision | None:
-        existing = address_table.get(raw_key)
-        if existing is not None and existing != logical_key:
-            return AddressCollision(raw_key=raw_key, first_logical_key=existing, second_logical_key=logical_key)
-        address_table[raw_key] = logical_key
-        return None
-
-    for module in ordered:
-        if module.module_type is None:
-            continue  # unrecognized - contributes no elements, doesn't threaten uniqueness (§6)
-        recognized_module_ordinal += 1
-        module_shape.append(module.module_type.value)
-        if module.module_type is ModuleType.VSN1:
-            vsn1_ordinal += 1
-        definition = definition_for_type(module.module_type)
-        for element in sorted(definition.elements, key=lambda e: e.index):
-            if element.role == "lcd":
-                continue  # not an input control in Phase 1
-            role_tags = _PBF4_ROLE_TAGS if module.module_type is ModuleType.PBF4 else _VSN1_ROLE_TAGS
-            tag = role_tags.get(element.role)
-            if tag is None:
-                continue
-
-            if tag in _VSN1_JOG_LABELS:
-                # Phase 1.3: ordinal-tagged, not singular `(tag, None)` - see
-                # _VSN1_JOG_LABELS' docstring comment above.
-                logical_key: _Key = (tag, vsn1_ordinal)
-                label = _VSN1_JOG_LABELS[tag]
-                display = f"VSN1 {label}" if recognized_vsn1_count == 1 else f"VSN1 #{vsn1_ordinal} {label}"
-                control_names[logical_key] = display
-            else:
-                counters[tag] += 1
-                index = counters[tag]
-                logical_key = (tag, index)
-                if tag == "grid_vsn1_button":
-                    local_index = ((index - 1) % _VSN1_BUTTONS_PER_MODULE) + 1
-                    display = f"VSN1 Button {local_index}" if recognized_vsn1_count == 1 else f"VSN1 #{vsn1_ordinal} Button {local_index}"
-                else:
-                    display = {
-                        "grid_fader": f"Grid Fader {index}",
-                        "grid_pbf4_pot": f"Grid Pot {index}",
-                        "grid_pbf4_button": f"Grid PBF4 Button {index}",
-                    }[tag]
-                control_names[logical_key] = display
-                if tag == "grid_fader":
-                    fader_raw_ccs.append(index)
-
-            control_module[logical_key] = ModuleRef(ordinal=recognized_module_ordinal, module_type=module.module_type.value)
-            raw_key = _raw_key_for(module.x, module.y, topology.current_page, element)
-            collision = _record(raw_key, logical_key)
-            if collision is not None:
-                return collision
-
-    bank_count = counters["grid_fader"]
+def _controller_from_elements(elements: GridElements, topology: GridTopology | None) -> GridRuntimeController:
+    fader_raw_ccs = [index for _, index in elements.fader_keys]
     membership = build_bank_membership(
         ControlsConfig(faders=tuple(fader_raw_ccs), knobs=(), mutes=(), solos=(), transport={}, jog_wheel=None),
         key_type="grid_fader",
     )
     opinionated_map = _fader_entries(fader_raw_ccs, key_type="grid_fader")
 
-    # PBF4's pot/button per-tag counters increment in lockstep with its fader's own
-    # (every PBF4 module contributes exactly one of each per channel, in the same
-    # per-module order - docs/llds/intech-grid.md § Module Definitions), so index i's
-    # pot/fader/button always belong to the same physical channel strip across any
-    # number/order of PBF4 modules mixed with VSN1 modules (whose elements never
-    # touch these three counters at all). `min(..., bank_count)` is defensive only -
-    # it's always equal today, since no other module type contributes a fader.
-    # @spec GRID-CTRL-011
-    pot_count = min(counters["grid_pbf4_pot"], bank_count)
-    button_count = min(counters["grid_pbf4_button"], bank_count)
+    # PBF4's pot/button per-tag counters increment in lockstep with its
+    # fader's own (every PBF4 module contributes exactly one of each per
+    # channel, in the same per-module order), so index i's pot/fader/button
+    # always belong to the same physical channel strip across any
+    # number/order of PBF4 modules mixed with VSN1 modules. `min(...,
+    # bank_count)` is defensive only - it's always equal today, since no
+    # other module type contributes a fader. @spec GRID-CTRL-011
+    bank_count = elements.fader_count
+    pot_count = min(len(elements.pot_keys), bank_count)
+    button_count = min(len(elements.pbf4_button_keys), bank_count)
     knob_to_fader = {("grid_pbf4_pot", i): ("grid_fader", i) for i in range(1, pot_count + 1)}
     mute_to_fader = {("grid_pbf4_button", i): ("grid_fader", i) for i in range(1, button_count + 1)}
 
-    controller = GridRuntimeController(
-        default_channel=topology.current_page % 16,
+    return GridRuntimeController(
+        default_channel=elements.default_channel,
         bank_count=bank_count,
         bank_fader_keys=membership["bank_fader_keys"],
         fader_keys=membership["fader_keys"],
         opinionated_map=opinionated_map,
-        control_names=control_names,
-        address_table=address_table,
+        control_names=_build_control_names(elements),
+        address_table=elements.address_table,
         topology=topology,
         knob_to_fader=knob_to_fader,
         mute_to_fader=mute_to_fader,
-        module_shape=tuple(module_shape),
-        control_module=control_module,
+        module_shape=elements.module_shape,
+        control_module=elements.control_module,
     )
-    return Ready(controller=controller)
 
 
 def resolve_grid_event(event: MidiEvent, controller: GridRuntimeController) -> MidiEvent | None:
     """Resolves a raw Grid `MidiEvent` into one carrying a stable logical
-    identity, by looking up `(event.type, event.number)` in the controller's
-    `address_table`. Returns `None` - never guesses - if the controller is
-    stale or the event matches nothing.
+    identity, via the shared package's generic `resolve_grid_event()`.
+    Returns `None` - never guesses - if the controller is stale or the
+    event matches nothing.
 
     @spec GRID-MIDI-003, GRID-MIDI-004, GRID-MIDI-005, GRID-MIDI-006, GRID-MIDI-007
     """
     if controller.is_stale:
         return None
-    logical = controller.address_table.get((event.type, event.number))
-    if logical is None:
-        return None
-    logical_type, logical_number = logical
-    return replace(event, type=logical_type, number=logical_number)
+    return _shared_resolve_grid_event(event, controller.address_table)
 
 
 def route_midi_event(event: MidiEvent, *, grid_active: bool, controller: GridRuntimeController | None) -> MidiEvent | None:

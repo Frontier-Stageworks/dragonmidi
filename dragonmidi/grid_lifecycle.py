@@ -1,34 +1,36 @@
 """Grid lifecycle orchestrator (docs/llds/intech-grid.md § Initialization
 Lifecycle, § Topology Change Policy, § Grid CDC Transport's ambiguous-chains
-rule). Ties together `GridTransport` discovery, `GridFrameAccumulator`
-parsing, `GridTopologyBuilder` settle/structural-change tracking, and
-`build_grid_controller()` construction into the single `poll()`-driven state
-machine `app.py`'s composition root drives, mirroring `MidiInputAdapter`'s
-existing poll/connect pattern (`docs/llds/midi-input.md § Device Discovery and
-Auto-Connect`) for a second transport.
+rule).
+
+**Phase 3 (Grid consolidation): thinned.** The hardware-fact state machine
+— transport discovery, frame parsing, settle/structural-change/staleness
+tracking, including the arrival-time-byte-timestamping and 2.0s-disconnect-
+timeout fixes adopted during this consolidation — now lives in
+`frontier_control_core.grid.lifecycle.GridLifecycle`
+(`~/github/control-core`, `docs/llds/grid.md`). This module wraps it,
+translating the shared, generic `GridStatus` vocabulary into DragonMIDI's
+own existing status names (unchanged, so `app.py` and this module's own
+callers need no changes), and layering DragonMIDI's own Mapping-Engine-
+shaped `GridRuntimeController` enrichment on top of the shared
+`GridElements` the wrapped lifecycle produces — without re-deriving it
+from the topology a second time (`grid_controller._controller_from_
+elements()`).
 """
 
 from __future__ import annotations
 
-import queue
 import time
 from collections.abc import Callable
 from enum import Enum
 
+from frontier_control_core.grid.lifecycle import GridLifecycle as _SharedGridLifecycle
+from frontier_control_core.grid.lifecycle import GridStatus as _SharedGridStatus
+from frontier_control_core.grid.resolution import GridElements
+from frontier_control_core.grid.topology import DEFAULT_SETTLE_WINDOW_SECONDS
+from frontier_control_core.grid.transport import GridTransport
+
 from .events import MidiEvent
-from .grid_controller import (
-    GRID_PROFILE_NAME,
-    AddressCollision,
-    GridRuntimeController,
-    Ready,
-    UnsupportedTopology,
-    build_grid_controller,
-    route_midi_event,
-)
-from .grid_protocol import GridFrameAccumulator
-from .grid_topology import DEFAULT_SETTLE_WINDOW_SECONDS, GridTopologyBuilder
-from .grid_transport import GridConnection, GridTransport
-from .queue_drain import drain_queue
+from .grid_controller import GRID_PROFILE_NAME, GridRuntimeController, _controller_from_elements, route_midi_event
 
 
 class GridStatus(Enum):
@@ -39,6 +41,17 @@ class GridStatus(Enum):
     UNSUPPORTED = "unsupported"  # settled, but the topology fails validation (multi-row, multi-VSN1)
     COLLISION = "collision"  # settled, but address-table construction found a collision
     STALE = "stale"  # was ACTIVE; a structural change invalidated it - requires reinitialize()
+
+
+_SHARED_STATUS_MAP: dict[_SharedGridStatus, GridStatus] = {
+    _SharedGridStatus.WAITING: GridStatus.WAITING,
+    _SharedGridStatus.AMBIGUOUS_TRANSPORT: GridStatus.AMBIGUOUS,
+    _SharedGridStatus.INITIALIZING: GridStatus.INITIALIZING,
+    _SharedGridStatus.ACTIVE: GridStatus.ACTIVE,
+    _SharedGridStatus.STALE: GridStatus.STALE,
+    _SharedGridStatus.UNSUPPORTED_TOPOLOGY: GridStatus.UNSUPPORTED,
+    _SharedGridStatus.ADDRESS_COLLISION: GridStatus.COLLISION,
+}
 
 
 class GridLifecycle:
@@ -53,17 +66,13 @@ class GridLifecycle:
         clock: Callable[[], float] = time.monotonic,
         settle_window: float = DEFAULT_SETTLE_WINDOW_SECONDS,
     ) -> None:
-        self._transport = transport
-        self._clock = clock
-        self._settle_window = settle_window
-        self._connection: GridConnection | None = None
-        self._byte_queue: queue.Queue[bytes] = queue.Queue()
-        self._accumulator = GridFrameAccumulator()
-        self._builder = GridTopologyBuilder(settle_window=settle_window)
+        self._shared = _SharedGridLifecycle(transport, clock=clock, settle_window=settle_window)
         self._controller: GridRuntimeController | None = None
-        self._built_at: float | None = None
+        # Cached, not a pure pass-through property, so a test double can
+        # still force a status directly (`lifecycle._status = ...`) the
+        # same way it could against the pre-consolidation implementation -
+        # kept in sync with the wrapped shared lifecycle on every poll().
         self._status = GridStatus.WAITING
-        self._unsupported_reason: str | None = None
 
     @property
     def status(self) -> GridStatus:
@@ -75,80 +84,29 @@ class GridLifecycle:
 
     @property
     def unsupported_reason(self) -> str | None:
-        return self._unsupported_reason
+        return self._shared.unsupported_reason
 
     def poll(self) -> None:
-        # Drains bytes queued by `_on_bytes` - always called here, on whatever
-        # thread `poll()` itself runs on (the Qt main thread in `app.py`), so
-        # `_accumulator`/`_builder` are only ever touched from one thread even
-        # though the real `SerialGridTransport` reads on a background thread
-        # (mirrors `MidiInputAdapter`'s on_event=queue.put + drain-on-tick).
-        drain_queue(self._byte_queue, self._handle_bytes)
-        now = self._clock()
-
-        if self._connection is None:
-            self._poll_discovery()
-            return
-
-        if self._controller is not None:
-            if not self._controller.is_stale and self._builder.has_changed_since(self._built_at, now):
-                self._controller.mark_stale()
-                self._status = GridStatus.STALE
-            return  # ACTIVE or STALE: no live rebuild either way (§10)
-
-        topology = self._builder.settled(now)
-        if topology is None:
-            return  # still INITIALIZING
-
-        outcome = build_grid_controller(topology)
-        if isinstance(outcome, Ready):
-            self._controller = outcome.controller
-            self._built_at = now
-            self._status = GridStatus.ACTIVE
-        elif isinstance(outcome, UnsupportedTopology):
-            self._status = GridStatus.UNSUPPORTED
-            self._unsupported_reason = outcome.reason
-        elif isinstance(outcome, AddressCollision):
-            self._status = GridStatus.COLLISION
-
-    def _poll_discovery(self) -> None:
-        candidates = self._transport.list_candidate_ports()
-        if len(candidates) == 0:
-            self._status = GridStatus.WAITING
-            return
-        if len(candidates) > 1:
-            self._status = GridStatus.AMBIGUOUS
-            return
-        port_name, _vid, _pid = candidates[0]
-        self._connection = self._transport.open(port_name, self._on_bytes)
-        self._status = GridStatus.INITIALIZING
-
-    def _on_bytes(self, data: bytes) -> None:
-        """The transport's read callback - may run on a background thread
-        (the real `SerialGridTransport` does). Only ever enqueues; `poll()`
-        is where `_accumulator`/`_builder` are actually touched."""
-        self._byte_queue.put(data)
-
-    def _handle_bytes(self, data: bytes) -> None:
-        now = self._clock()
-        for heartbeat in self._accumulator.feed(data):
-            self._builder.observe(heartbeat, now=now)
+        elements: GridElements | None = self._shared.poll()
+        self._status = _SHARED_STATUS_MAP[self._shared.status]
+        if elements is not None:
+            self._controller = _controller_from_elements(elements, topology=None)
+        elif self._status is GridStatus.STALE and self._controller is not None and not self._controller.is_stale:
+            # The shared lifecycle has already transitioned to STALE
+            # internally; mirror that onto the GridRuntimeController wrapper
+            # this app's own MappingEngine/MidiInputAdapter hold a reference
+            # to, so resolve_grid_event() (which checks controller.is_stale,
+            # not this class's own status) stops resolving immediately too.
+            self._controller.mark_stale()
 
     def reinitialize(self) -> None:
         """Reselecting "Intech Grid" from the Controller Profile dropdown
         calls this: closes the current connection (if any) and resets to a
         fresh discovery/settle cycle - the only supported way to pick up a
         structural change (docs/llds/intech-grid.md § Topology Change Policy)."""
-        if self._connection is not None:
-            self._connection.close()
-        self._connection = None
-        self._byte_queue = queue.Queue()
-        self._accumulator = GridFrameAccumulator()
-        self._builder = GridTopologyBuilder(settle_window=self._settle_window)
-        self._controller = None
-        self._built_at = None
+        self._shared.select()
         self._status = GridStatus.WAITING
-        self._unsupported_reason = None
+        self._controller = None
 
 
 class GridAppCoordinator:
