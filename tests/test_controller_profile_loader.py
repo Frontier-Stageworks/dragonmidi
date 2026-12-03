@@ -262,8 +262,9 @@ def test_bundled_studio_and_nanokontrol2_yaml_declare_their_unconfirmed_controls
     real Guided Capture session (Phase 1.6.1, 2026-11-12) - both tuples are
     now empty for it. nanoKONTROL2's remain unconfirmed (no capture evidence
     gathered for it yet)."""
-    bundled_dir = Path(__file__).resolve().parent.parent / "dragonmidi" / "controllers"
-    result = load_controller_profiles(bundled_dir=bundled_dir, user_dir=tmp_path / "controllers")
+    from frontier_control_core.persistence.catalog import bundled_controllers_dir
+
+    result = load_controller_profiles(bundled_dir=bundled_controllers_dir(), user_dir=tmp_path / "controllers")
     by_name = {p.name: p for p in result.profiles}
     assert by_name["nanoKONTROL Studio"].unconfirmed_channel_controls == ()
     assert by_name["nanoKONTROL Studio"].unconfirmed_global_controls == ()

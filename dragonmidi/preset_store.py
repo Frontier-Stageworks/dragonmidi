@@ -1,8 +1,28 @@
+"""Phase 4 (Controller Identity & Catalog) migration: this module's own
+public function signatures (`load_bank_actions`/`load_group_axis_targets`/
+`save_group_axis_targets`) and their validation/bounds-checking behavior
+are **unchanged** — only the underlying file I/O is now a thin wrapper over
+`frontier_control_core.persistence.configuration_store.ConfigurationStore`,
+with this module's own `bank_axes`/`bank_actions` JSON shape carried
+unchanged inside `ConfigurationRecord.payload` (an opaque mapping Control
+Core never inspects). `profile_name`, despite its name, is always actually
+a Named Controller `id` at every real call site (`app.py`) — this was
+already true before this migration, confirmed by direct inspection.
+
+A pre-Phase-4 on-disk file (the old flat `{"bank_axes": ..., "bank_actions":
+...}` shape, with no `controller_id`/`payload` envelope) is migrated
+in-place, once, the same retroactive-upgrade-on-next-use pattern
+`named_controller_registry.py`'s own legacy-file migration uses.
+"""
+
 from __future__ import annotations
 
 import json
 import logging
 from pathlib import Path
+
+from frontier_control_core.persistence.configuration_store import ConfigurationRecord, ConfigurationStore
+from frontier_control_core.persistence.named_controller import CollisionPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -11,8 +31,36 @@ _MIN_GROUP_INDEX = 1
 _MAX_GROUP_INDEX = 5
 
 
-def _file_path(configurations_dir: Path, profile_name: str) -> Path:
-    return configurations_dir / f"{profile_name}.json"
+def _migrate_legacy_preset_file(configurations_dir: Path, profile_name: str) -> None:
+    """One-time, idempotent, in-place upgrade of a pre-Phase-4 flat preset
+    file to the `ConfigurationRecord` envelope shape. A file already in the
+    new shape, or one that is not a recognizable legacy preset shape at
+    all, is left alone."""
+    path = configurations_dir / f"{profile_name}.json"
+    if not path.is_file():
+        return
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(raw, dict) or "controller_id" in raw:
+        return
+    if "bank_axes" not in raw and "bank_actions" not in raw:
+        return
+    payload = {"bank_axes": raw.get("bank_axes", {}), "bank_actions": raw.get("bank_actions", {})}
+    store = ConfigurationStore(configurations_dir)
+    store.save(ConfigurationRecord(controller_id=profile_name, payload=payload), on_collision=CollisionPolicy.OVERWRITE)
+
+
+def _load_payload(configurations_dir: Path, profile_name: str) -> dict:
+    _migrate_legacy_preset_file(configurations_dir, profile_name)
+    store = ConfigurationStore(configurations_dir)
+    try:
+        record = store.load(profile_name)
+    except (OSError, ValueError) as exc:
+        logger.warning("Skipping unreadable Preset Store file for %s: %s", profile_name, exc)
+        return {}
+    return dict(record.payload) if record is not None else {}
 
 
 def _parse_index(raw: object, low: int, high: int) -> int | None:
@@ -67,23 +115,14 @@ def load_bank_actions(configurations_dir: Path, profile_name: str, bank_count: i
     """Loads a Controller Profile's persisted per-Bank Rotary/Button action
     overrides (Phase 1.2) - the independent-assignment counterpart to
     `load_group_axis_targets`, stored under its own `bank_actions` key in the
-    same per-profile file. Bounds-checked the same way; a missing file or
+    same per-profile record. Bounds-checked the same way; a missing file or
     missing key is an empty table, not an error.
 
     @spec MAP-STORE-001, MAP-STORE-002, MAP-STORE-003, MAP-BTNACT-005
     """
-    path = _file_path(configurations_dir, profile_name)
-    if not path.is_file():
-        return {}
-
-    try:
-        with path.open("r", encoding="utf-8") as handle:
-            raw = json.load(handle)
-    except (OSError, json.JSONDecodeError) as exc:
-        logger.warning("Skipping unreadable Preset Store file %s: %s", path, exc)
-        return {}
-
-    bank_actions = raw.get("bank_actions") if isinstance(raw, dict) else None
+    raw = _load_payload(configurations_dir, profile_name)
+    bank_actions = raw.get("bank_actions")
+    path = configurations_dir / f"{profile_name}.json"
     if not isinstance(bank_actions, dict):
         return {}
 
@@ -112,18 +151,9 @@ def load_group_axis_targets(configurations_dir: Path, profile_name: str, bank_co
 
     @spec MAP-STORE-001, MAP-STORE-002, MAP-STORE-003
     """
-    path = _file_path(configurations_dir, profile_name)
-    if not path.is_file():
-        return {}
-
-    try:
-        with path.open("r", encoding="utf-8") as handle:
-            raw = json.load(handle)
-    except (OSError, json.JSONDecodeError) as exc:
-        logger.warning("Skipping unreadable Preset Store file %s: %s", path, exc)
-        return {}
-
-    bank_axes = raw.get("bank_axes") if isinstance(raw, dict) else None
+    raw = _load_payload(configurations_dir, profile_name)
+    bank_axes = raw.get("bank_axes")
+    path = configurations_dir / f"{profile_name}.json"
     if not isinstance(bank_axes, dict):
         return {}
 
@@ -151,11 +181,11 @@ def save_group_axis_targets(
 ) -> None:
     """Writes a Controller Profile's complete (Bank, Group) axis-assignment table
     and, as of Phase 1.2, its per-Bank Rotary/Button action overrides - both in one
-    atomic full rewrite of the same file, replacing any previous contents entirely
-    (not a diff/merge): a caller who only has one of the two pieces at hand must
-    still pass the other (`MappingEngine.dump_group_axis_targets`/
+    atomic full rewrite of the same record, replacing any previous contents
+    entirely (not a diff/merge): a caller who only has one of the two pieces at
+    hand must still pass the other (`MappingEngine.dump_group_axis_targets`/
     `dump_bank_control_actions` together, always re-dumped fresh from the engine)
-    rather than this function merging with the file's existing contents, which
+    rather than this function merging with the record's existing contents, which
     would reintroduce the staleness/race this module's full-rewrite design
     deliberately avoids. `bank_actions` defaults to an empty table for a caller
     that hasn't adopted it yet - unchanged behavior, just an added empty key.
@@ -167,16 +197,14 @@ def save_group_axis_targets(
 
     @spec MAP-STORE-001, MAP-STORE-004, MAP-STORE-005, MAP-STORE-006, MAP-BTNACT-005
     """
-    path = _file_path(configurations_dir, profile_name)
     payload = {
         "bank_axes": {
             str(bank_index): {str(group_index): entry for group_index, entry in groups.items()} for bank_index, groups in bank_axes.items()
         },
         "bank_actions": {str(bank_index): dict(actions) for bank_index, actions in (bank_actions or {}).items()},
     }
+    store = ConfigurationStore(configurations_dir)
     try:
-        configurations_dir.mkdir(parents=True, exist_ok=True)
-        with path.open("w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, sort_keys=True)
+        store.save(ConfigurationRecord(controller_id=profile_name, payload=payload), on_collision=CollisionPolicy.OVERWRITE)
     except OSError as exc:
-        logger.warning("Failed to save Preset Store file %s: %s", path, exc)
+        logger.warning("Failed to save Preset Store file for %s: %s", profile_name, exc)

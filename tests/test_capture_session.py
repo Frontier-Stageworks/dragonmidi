@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from pathlib import Path
+
+from frontier_control_core.persistence.catalog import bundled_controllers_dir as _bundled_controllers_dir
 
 from dragonmidi.capture_session import (
     CaptureStep,
@@ -42,10 +43,6 @@ class _ControllerWithoutUnconfirmedFields:
     """Stands in for a Grid-style controller with no such concept at all."""
 
     bank_count: int = 8
-
-
-def _bundled_controllers_dir() -> Path:
-    return Path(__file__).resolve().parent.parent / "dragonmidi" / "controllers"
 
 
 def _cc(number: int = 36, channel: int = 15, raw_value: int = 127) -> MidiEvent:

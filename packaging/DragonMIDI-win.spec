@@ -28,7 +28,13 @@ a = Analysis(
     datas=[
         (os.path.join(REPO_ROOT, 'assets/dragonmidi.ico'), '.'),
         (os.path.join(REPO_ROOT, 'assets/dragonmidi.png'), '.'),
-        (os.path.join(REPO_ROOT, 'dragonmidi/controllers'), 'dragonmidi/controllers'),
+        # Phase 4 (Controller Identity & Catalog): the bundled Controller
+        # Profile YAML catalog now lives in frontier_control_core itself
+        # (CTLID-CAT-001), not dragonmidi/controllers (deleted) - bundled
+        # as non-code package data, which PyInstaller's static analysis
+        # does not pick up on its own and must be listed explicitly, same
+        # as dragonmidi's own assets above.
+        (os.path.join(CONTROL_CORE_SRC, 'frontier_control_core', 'controllers'), 'frontier_control_core/controllers'),
     ],
     hiddenimports=[
         'mido.backends.rtmidi',

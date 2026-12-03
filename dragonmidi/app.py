@@ -22,6 +22,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from frontier_control_core.persistence.catalog import bundled_controllers_dir as _shared_bundled_controllers_dir
+
 from .active_controller import ActiveController
 from .config import ConfigController, EndpointConfig
 from .controller_profile import ControllerProfile
@@ -144,11 +146,16 @@ def _asset_path(filename: str) -> str | None:
 
 
 def _bundled_controllers_dir() -> Path:
-    """@spec PROFILE-LOAD-001 (bundled-folder resolution, same frozen-vs-dev branch
-    as `_asset_path`)."""
-    if getattr(sys, "frozen", False):
-        return Path(sys._MEIPASS) / "dragonmidi" / "controllers"  # type: ignore[attr-defined]
-    return Path(__file__).resolve().parent / "controllers"
+    """@spec PROFILE-LOAD-001, CTLID-CAT-001, CTLID-CAT-002
+
+    Phase 4 (Controller Identity & Catalog): the bundled Controller Profile
+    YAML catalog is now the one authoritative copy in frontier_control_core
+    itself (`dragonmidi/controllers/` deleted) - resolved the same way for
+    both a frozen build and a dev environment, since `importlib.resources`
+    already handles that distinction correctly for an installed/bundled
+    package.
+    """
+    return _shared_bundled_controllers_dir()
 
 
 def _user_controllers_dir() -> Path:

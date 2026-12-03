@@ -17,20 +17,49 @@ recognized module-type names) - accurate enough to distinguish different
 *kinds* of arrangement, not to distinguish two physically distinct rigs that
 happen to share one. A shape matching more than one saved Named Controller is
 always surfaced as ambiguous, never resolved by a heuristic.
+
+@spec CTLID-REG-008: this module's own existing test suite (`tests/
+test_named_controller_registry.py`, `tests/test_named_controller_dialog.py`,
+`tests/test_app_named_controller_wiring.py`), unchanged in assertions,
+is this requirement's verification evidence — confirms this module's
+pre-migration behavior is preserved exactly now that it is a thin wrapper
+over ~/github/control-core's shared `NamedControllerRegistry`.
+
+Phase 4 (Controller Identity & Catalog) migration: this module's own
+`NamedController`/`Activated`/`Ambiguous` types and every public function's
+signature are **unchanged** — this is now a thin adapter translating
+DragonMIDI's own `kind`/`profile_name`/`module_shape` shape to and from
+`frontier_control_core.persistence.named_controller`'s generalized
+`DeviceClass`/`DeviceInstanceKey` shape, delegating all file I/O, schema
+versioning, and directory-scan fault-tolerance to the shared
+`NamedControllerRegistry`. Every save call site uses
+`CollisionPolicy.OVERWRITE` explicitly, matching this module's own
+pre-migration behavior (an unconditional overwrite-by-filename, with no
+collision check of any kind).
+
+**Known, accepted limitation**: `ControllerProfile` (Phase 1) carries no
+manufacturer field, so a static controller's `DeviceClass.manufacturer` is
+recorded as `"unknown"` rather than asserting an unverified fact (e.g.
+"Korg") for a future third-party user-contributed profile this module has
+no way to confirm the manufacturer of. This does not affect any resolution
+behavior here — DragonMIDI's static path never exercises ambiguity
+resolution across device classes with different manufacturers.
 """
 
 from __future__ import annotations
 
 import json
-import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-logger = logging.getLogger(__name__)
+from frontier_control_core.identity.control_identity import DeviceClass, SingleInstance, StructuralFingerprint
+from frontier_control_core.persistence.named_controller import CollisionPolicy
+from frontier_control_core.persistence.named_controller import NamedController as _SharedNamedController
+from frontier_control_core.persistence.named_controller import NamedControllerRegistry as _SharedRegistry
 
-_GRID_ID_PATTERN = re.compile(r"^grid-(\d+)$")
+_GRID_DEVICE_CLASS = DeviceClass(manufacturer="Intech Studio", model="Grid")
 _LEGACY_GRID_PRESET_NAME = "Intech Grid"
 
 
@@ -57,15 +86,60 @@ class Ambiguous:
     candidates: tuple[NamedController, ...]
 
 
-def _file_path(named_controllers_dir: Path, id_: str) -> Path:
-    return named_controllers_dir / f"{id_}.json"
+def _device_class_for_static(profile_name: str) -> DeviceClass:
+    return DeviceClass(manufacturer="unknown", model=profile_name)
+
+
+def _to_shared(local: NamedController) -> _SharedNamedController:
+    if local.kind == "grid":
+        device_class = _GRID_DEVICE_CLASS
+        instance_key = (
+            StructuralFingerprint(signature=local.module_shape) if local.module_shape is not None else SingleInstance()
+        )
+    else:
+        device_class = _device_class_for_static(local.profile_name or local.id)
+        instance_key = SingleInstance()
+    return _SharedNamedController(
+        id=local.id,
+        display_name=local.display_name,
+        device_class=device_class,
+        instance_key=instance_key,
+        created_at=local.created_at,
+        is_builtin=local.is_builtin,
+    )
+
+
+def _from_shared(shared: _SharedNamedController) -> NamedController:
+    if shared.device_class == _GRID_DEVICE_CLASS:
+        kind = "grid"
+        profile_name = None
+        module_shape = shared.instance_key.signature if isinstance(shared.instance_key, StructuralFingerprint) else None
+    else:
+        kind = "static"
+        profile_name = shared.device_class.model
+        module_shape = None
+    return NamedController(
+        id=shared.id,
+        display_name=shared.display_name,
+        kind=kind,
+        profile_name=profile_name,
+        module_shape=module_shape,
+        created_at=shared.created_at,
+        is_builtin=shared.is_builtin,
+    )
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _parse_named_controller(raw: object) -> NamedController | None:
+def _parse_legacy_payload(raw: object) -> NamedController | None:
+    """Parses DragonMIDI's own pre-Phase-4 on-disk shape
+    (`kind`/`profile_name`/`module_shape`, no `device_class`/`instance_key`
+    at all) — the exact logic this module's own pre-migration
+    `_parse_named_controller()` used, kept here solely to recognize and
+    upgrade an existing user's real on-disk files, not as this module's
+    own current format."""
     if not isinstance(raw, dict):
         return None
     id_ = raw.get("id")
@@ -95,51 +169,45 @@ def _parse_named_controller(raw: object) -> NamedController | None:
     )
 
 
-def load_registry(named_controllers_dir: Path) -> tuple[NamedController, ...]:
-    """Discovers every `*.json` file in `named_controllers_dir`, creating the
-    folder if absent. A file that fails to parse is skipped with a logged
-    warning, never raised - the rest of the folder still loads.
-
-    @spec NAMEDCTRL-DATA-002, NAMEDCTRL-DATA-003
-    """
-    named_controllers_dir.mkdir(parents=True, exist_ok=True)
-    results: list[NamedController] = []
+def _migrate_legacy_files(named_controllers_dir: Path) -> None:
+    """One-time, idempotent, in-place upgrade of any pre-Phase-4 on-disk
+    file (DragonMIDI's own `kind`/`profile_name`/`module_shape` shape) to
+    the shared registry's `device_class`/`instance_key` shape — the same
+    retroactive-upgrade-on-next-use pattern `ensure_static_named_controller`
+    already used for `is_builtin` (Phase 1.4). A file already in the new
+    shape, or one that is genuinely malformed either way, is left alone —
+    the shared registry's own `load()` handles both cases correctly on its
+    own (reads the new-shape file normally; skips-and-logs the malformed
+    one)."""
+    if not named_controllers_dir.is_dir():
+        return
     for path in sorted(named_controllers_dir.glob("*.json")):
         try:
-            with path.open("r", encoding="utf-8") as handle:
-                raw = json.load(handle)
-        except (OSError, json.JSONDecodeError) as exc:
-            logger.warning("Skipping unreadable Named Controller file %s: %s", path, exc)
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
             continue
-        parsed = _parse_named_controller(raw)
-        if parsed is None:
-            logger.warning("Skipping malformed Named Controller file %s", path)
+        if not isinstance(raw, dict) or "device_class" in raw:
             continue
-        results.append(parsed)
-    return tuple(results)
+        legacy = _parse_legacy_payload(raw)
+        if legacy is None:
+            continue
+        save_named_controller(named_controllers_dir, legacy)
+
+
+def load_registry(named_controllers_dir: Path) -> tuple[NamedController, ...]:
+    """@spec NAMEDCTRL-DATA-002, NAMEDCTRL-DATA-003"""
+    _migrate_legacy_files(named_controllers_dir)
+    registry = _SharedRegistry(named_controllers_dir)
+    return tuple(_from_shared(c) for c in registry.load())
 
 
 def save_named_controller(named_controllers_dir: Path, controller: NamedController) -> None:
-    """One file per Named Controller, named after its `id`. Fails silently on
-    a write error, matching `preset_store.py`'s precedent - in-memory state
-    stays authoritative for the running session regardless.
+    """One file per Named Controller, named after its `id`. Unconditional
+    overwrite-by-filename, matching this function's pre-migration behavior
+    exactly.
     """
-    path = _file_path(named_controllers_dir, controller.id)
-    payload = {
-        "id": controller.id,
-        "display_name": controller.display_name,
-        "kind": controller.kind,
-        "profile_name": controller.profile_name,
-        "module_shape": list(controller.module_shape) if controller.module_shape is not None else None,
-        "created_at": controller.created_at,
-        "is_builtin": controller.is_builtin,
-    }
-    try:
-        named_controllers_dir.mkdir(parents=True, exist_ok=True)
-        with path.open("w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, sort_keys=True)
-    except OSError as exc:
-        logger.warning("Failed to save Named Controller file %s: %s", path, exc)
+    registry = _SharedRegistry(named_controllers_dir)
+    registry.save(_to_shared(controller), on_collision=CollisionPolicy.OVERWRITE)
 
 
 def ensure_static_named_controller(named_controllers_dir: Path, profile_name: str) -> NamedController:
@@ -153,12 +221,6 @@ def ensure_static_named_controller(named_controllers_dir: Path, profile_name: st
     for existing in load_registry(named_controllers_dir):
         if existing.id == profile_name and existing.kind == "static":
             if not existing.is_builtin:
-                # Self-healing upgrade: a record in this exact shape (`id ==
-                # profile_name`, `kind == "static"`) can only ever have been
-                # created by this function - whether under a pre-Phase-1.4
-                # installation (no `is_builtin` key at all, parsed as False)
-                # or a 1.4+ one - so it is always "the builtin," retroactively
-                # corrected here rather than left permanently unprotected.
                 existing = NamedController(
                     id=existing.id,
                     display_name=existing.display_name,
@@ -183,43 +245,22 @@ def ensure_static_named_controller(named_controllers_dir: Path, profile_name: st
 
 
 _STATIC_SIBLING_ID_PATTERN = re.compile(r"^(.*) \((\d+)\)$")
+_GRID_ID_PATTERN = re.compile(r"^grid-(\d+)$")
 
 
 def configurations_for_profile(named_controllers_dir: Path, profile_name: str) -> tuple[NamedController, ...]:
-    """Every saved configuration for a static Controller Profile - the builtin
-    (`id == profile_name`) plus any Save-As-created siblings - ordered by
-    `created_at`. Safe to load any of them against the active hardware
-    unconditionally: a Korg profile's physical shape cannot vary, so there is
-    nothing to validate the way `shape_matches_connected_hardware` validates
-    a Grid candidate.
-
-    @spec NAMEDCTRL-CONFIG-002
-    """
+    """@spec NAMEDCTRL-CONFIG-002"""
     matches = [c for c in load_registry(named_controllers_dir) if c.kind == "static" and c.profile_name == profile_name]
     return tuple(sorted(matches, key=lambda c: c.created_at))
 
 
 def configurations_for_grid(named_controllers_dir: Path) -> tuple[NamedController, ...]:
-    """Every saved Grid configuration, regardless of `module_shape` -
-    deliberately unfiltered, so a saved rig stays listable (and renamable)
-    even while a different shape is connected. The caller is responsible for
-    checking `shape_matches_connected_hardware` per candidate.
-
-    @spec NAMEDCTRL-CONFIG-003
-    """
+    """@spec NAMEDCTRL-CONFIG-003"""
     return tuple(sorted((c for c in load_registry(named_controllers_dir) if c.kind == "grid"), key=lambda c: c.created_at))
 
 
 def next_static_sibling_id(named_controllers_dir: Path, profile_name: str) -> str:
-    """`f"{profile_name} ({n})"`, `n` one greater than the highest existing
-    numeric suffix among ids matching that exact pattern for this
-    `profile_name` - the same "scan the highest suffix, not a count"
-    robustness `next_grid_id` already uses, so a deleted sibling's number is
-    never silently reissued. Starts at `2`, since the bare `profile_name`
-    (the builtin) is implicitly "configuration 1."
-
-    @spec NAMEDCTRL-CONFIG-005
-    """
+    """@spec NAMEDCTRL-CONFIG-005"""
     highest = 1
     for controller in load_registry(named_controllers_dir):
         if controller.kind != "static":
@@ -231,11 +272,7 @@ def next_static_sibling_id(named_controllers_dir: Path, profile_name: str) -> st
 
 
 def create_static_named_controller(named_controllers_dir: Path, profile_name: str, display_name: str) -> NamedController:
-    """Korg's Save-As counterpart to `create_grid_named_controller` - a fresh
-    sibling `id` under the same `profile_name`, `is_builtin = False`.
-
-    @spec NAMEDCTRL-CONFIG-004
-    """
+    """@spec NAMEDCTRL-CONFIG-004"""
     created = NamedController(
         id=next_static_sibling_id(named_controllers_dir, profile_name),
         display_name=display_name,
@@ -249,12 +286,7 @@ def create_static_named_controller(named_controllers_dir: Path, profile_name: st
 
 
 def shape_matches_connected_hardware(controller: NamedController, connected_shape: tuple[str, ...]) -> bool:
-    """A pure equality check, given its own name so the Load dialog and the
-    Load handler's defensive re-check (`docs/llds/app-ui.md § Save/Save As/
-    Load UI`) never drift into two slightly different comparisons.
-
-    @spec NAMEDCTRL-CONFIG-006
-    """
+    """@spec NAMEDCTRL-CONFIG-006"""
     return controller.module_shape == connected_shape
 
 
@@ -263,14 +295,7 @@ def default_display_name(module_shape: tuple[str, ...]) -> str:
 
 
 def next_grid_id(named_controllers_dir: Path) -> str:
-    """`grid-{n}`, `n` one greater than the *highest existing numeric suffix*
-    among `kind == "grid"` entries matching that form - not a count, which
-    could collide with a surviving higher-numbered entry after a lower one
-    was deleted. The legacy-migration `"Intech Grid"` id never matches this
-    pattern and is ignored by this scan.
-
-    @spec NAMEDCTRL-MATCH-005
-    """
+    """@spec NAMEDCTRL-MATCH-005"""
     highest = 0
     for controller in load_registry(named_controllers_dir):
         if controller.kind != "grid":
@@ -282,12 +307,6 @@ def next_grid_id(named_controllers_dir: Path) -> str:
 
 
 def create_grid_named_controller(named_controllers_dir: Path, module_shape: tuple[str, ...], display_name: str) -> NamedController:
-    """Explicit creation under a user-supplied `display_name`, used when the
-    Named Controller Ambiguous dialog's "Create new configuration" choice is
-    taken (`NAMEDCTRL-AMBIG-002`) - the same `id`-generation scheme
-    `resolve_grid_named_controller`'s zero-candidate path uses, but with the
-    caller's name instead of the shape-derived default.
-    """
     created = NamedController(
         id=next_grid_id(named_controllers_dir),
         display_name=display_name,
@@ -310,6 +329,7 @@ def resolve_grid_named_controller(
 
     @spec NAMEDCTRL-MATCH-001 through NAMEDCTRL-MATCH-006
     @spec NAMEDCTRL-MIGRATE-001, NAMEDCTRL-MIGRATE-002, NAMEDCTRL-MIGRATE-003
+    @spec CTLID-AMBIG-005, CTLID-AMBIG-006, CTLID-TOPO-001
     """
     registry = load_registry(named_controllers_dir)
     grid_entries = [c for c in registry if c.kind == "grid"]
@@ -344,13 +364,7 @@ def resolve_grid_named_controller(
 
 
 def rename_named_controller(named_controllers_dir: Path, id_: str, new_display_name: str) -> NamedController:
-    """Changes only `display_name`; `id`/`kind`/`profile_name`/`module_shape`
-    are unchanged, written back to the same file. Raises `ValueError` if no
-    record with `id_` exists - a programming-error case, since the UI only
-    ever renames a Named Controller it just read from the registry.
-
-    @spec NAMEDCTRL-DATA-004
-    """
+    """@spec NAMEDCTRL-DATA-004"""
     for existing in load_registry(named_controllers_dir):
         if existing.id == id_:
             renamed = NamedController(
@@ -364,3 +378,23 @@ def rename_named_controller(named_controllers_dir: Path, id_: str, new_display_n
             save_named_controller(named_controllers_dir, renamed)
             return renamed
     raise ValueError(f"No Named Controller with id {id_!r}")
+
+
+__all__ = [
+    "NamedController",
+    "Activated",
+    "Ambiguous",
+    "load_registry",
+    "save_named_controller",
+    "ensure_static_named_controller",
+    "configurations_for_profile",
+    "configurations_for_grid",
+    "next_static_sibling_id",
+    "create_static_named_controller",
+    "shape_matches_connected_hardware",
+    "default_display_name",
+    "next_grid_id",
+    "create_grid_named_controller",
+    "resolve_grid_named_controller",
+    "rename_named_controller",
+]
