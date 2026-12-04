@@ -284,3 +284,63 @@ def test_preset_store_skips_a_grid_bank_index_beyond_the_currently_connected_cha
     save_group_axis_targets(configs_dir, GRID_PROFILE_NAME, {1: {1: _VALID_ENTRY}, 8: {1: _VALID_ENTRY}})
     loaded = load_group_axis_targets(configs_dir, GRID_PROFILE_NAME, 4)
     assert loaded == {1: {1: _VALID_ENTRY}}
+
+
+# --- 2026-12-04 closeout: migration safety (backup, idempotency, data preservation) ---
+
+
+def _write_legacy_preset(configs_dir: Path, profile_name: str = "nanoKONTROL Studio") -> dict:
+    configs_dir.mkdir(parents=True, exist_ok=True)
+    legacy_payload = {
+        "bank_axes": {"1": {"1": _VALID_ENTRY}},
+        "bank_actions": {"2": {"rotary": "pan", "button": "solo"}},
+    }
+    (configs_dir / f"{profile_name}.json").write_text(json.dumps(legacy_payload), encoding="utf-8")
+    return legacy_payload
+
+
+def test_legacy_preset_migration_backs_up_the_original_file_before_overwriting(configs_dir: Path) -> None:
+    legacy_payload = _write_legacy_preset(configs_dir)
+
+    load_group_axis_targets(configs_dir, "nanoKONTROL Studio", 8)
+
+    backup_path = configs_dir / "nanoKONTROL Studio.json.pre-phase4.bak"
+    assert backup_path.is_file()
+    assert json.loads(backup_path.read_text(encoding="utf-8")) == legacy_payload
+    live = json.loads((configs_dir / "nanoKONTROL Studio.json").read_text(encoding="utf-8"))
+    assert "controller_id" in live
+
+
+def test_legacy_preset_migration_is_idempotent_across_repeated_loads(configs_dir: Path) -> None:
+    _write_legacy_preset(configs_dir)
+
+    load_group_axis_targets(configs_dir, "nanoKONTROL Studio", 8)
+    after_first = (configs_dir / "nanoKONTROL Studio.json").read_text(encoding="utf-8")
+    backup_after_first = (configs_dir / "nanoKONTROL Studio.json.pre-phase4.bak").read_text(encoding="utf-8")
+
+    load_group_axis_targets(configs_dir, "nanoKONTROL Studio", 8)
+    load_bank_actions(configs_dir, "nanoKONTROL Studio", 8)
+
+    assert (configs_dir / "nanoKONTROL Studio.json").read_text(encoding="utf-8") == after_first
+    assert (configs_dir / "nanoKONTROL Studio.json.pre-phase4.bak").read_text(encoding="utf-8") == backup_after_first
+
+
+def test_legacy_preset_migration_preserves_bank_axes_and_bank_actions(configs_dir: Path) -> None:
+    _write_legacy_preset(configs_dir)
+
+    axes = load_group_axis_targets(configs_dir, "nanoKONTROL Studio", 8)
+    actions = load_bank_actions(configs_dir, "nanoKONTROL Studio", 8)
+
+    assert axes == {1: {1: _VALID_ENTRY}}
+    assert actions == {2: {"rotary": "pan", "button": "solo"}}
+
+
+def test_legacy_preset_migration_does_not_touch_or_back_up_an_unreadable_file(configs_dir: Path) -> None:
+    configs_dir.mkdir(parents=True, exist_ok=True)
+    bad_path = configs_dir / "Test.json"
+    bad_path.write_text("{not valid json", encoding="utf-8")
+
+    load_group_axis_targets(configs_dir, "Test", 8)
+
+    assert bad_path.read_text(encoding="utf-8") == "{not valid json"
+    assert not (configs_dir / "Test.json.pre-phase4.bak").exists()

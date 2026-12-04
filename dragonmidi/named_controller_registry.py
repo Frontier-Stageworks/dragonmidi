@@ -58,6 +58,7 @@ from frontier_control_core.identity.control_identity import DeviceClass, SingleI
 from frontier_control_core.persistence.named_controller import CollisionPolicy
 from frontier_control_core.persistence.named_controller import NamedController as _SharedNamedController
 from frontier_control_core.persistence.named_controller import NamedControllerRegistry as _SharedRegistry
+from frontier_control_core.persistence.schema import backup_legacy_file
 
 _GRID_DEVICE_CLASS = DeviceClass(manufacturer="Intech Studio", model="Grid")
 _LEGACY_GRID_PRESET_NAME = "Intech Grid"
@@ -174,11 +175,32 @@ def _migrate_legacy_files(named_controllers_dir: Path) -> None:
     file (DragonMIDI's own `kind`/`profile_name`/`module_shape` shape) to
     the shared registry's `device_class`/`instance_key` shape — the same
     retroactive-upgrade-on-next-use pattern `ensure_static_named_controller`
-    already used for `is_builtin` (Phase 1.4). A file already in the new
-    shape, or one that is genuinely malformed either way, is left alone —
-    the shared registry's own `load()` handles both cases correctly on its
-    own (reads the new-shape file normally; skips-and-logs the malformed
-    one)."""
+    already used for `is_builtin` (Phase 1.4).
+
+    **Non-destructive on validation failure**: a file already in the new
+    shape, or one that is genuinely malformed either way (unreadable JSON,
+    or JSON that `_parse_legacy_payload()` can't make sense of as the old
+    shape either), is left alone — never backed up, never overwritten.
+    The shared registry's own `load()` handles both remaining cases
+    correctly on its own (reads an already-new-shape file normally;
+    skips-and-logs a genuinely malformed one).
+
+    **Idempotent**: a file already migrated carries `device_class` and is
+    skipped on every subsequent call — this function only ever reaches
+    its own write path once per file, for the whole lifetime of a given
+    on-disk file.
+
+    **Backup before overwrite (2026-12-04 closeout, `CTLID-SCHEMA-009`)**:
+    the original file's exact bytes are preserved as `{id}.json.pre-
+    phase4.bak` *before* this function's own call into
+    `save_named_controller()` overwrites the original in the new shape —
+    the recovery path for a downgrade to a pre-Phase-4 build, which
+    cannot parse the new shape at all (see `backup_legacy_file()`'s own
+    docstring). The backup write and the registry's own save are each
+    independently atomic (`write_json_atomic()`); an interruption between
+    the two leaves either the pre-migration file or the backup-plus-pre-
+    migration-file state, never a half-written file of either.
+    """
     if not named_controllers_dir.is_dir():
         return
     for path in sorted(named_controllers_dir.glob("*.json")):
@@ -191,6 +213,7 @@ def _migrate_legacy_files(named_controllers_dir: Path) -> None:
         legacy = _parse_legacy_payload(raw)
         if legacy is None:
             continue
+        backup_legacy_file(path)
         save_named_controller(named_controllers_dir, legacy)
 
 

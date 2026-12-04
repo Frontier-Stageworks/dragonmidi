@@ -312,6 +312,122 @@ def test_ensure_static_named_controller_self_heals_a_pre_phase_1_4_record_to_bui
     assert len(reloaded) == 1  # same file, not a new one
 
 
+# --- 2026-12-04 closeout: migration safety (backup, idempotency, data preservation) ---
+
+
+def _write_legacy_static(tmp_path, filename: str = "nanoKONTROL2.json") -> dict:
+    legacy_payload = {
+        "id": "nanoKONTROL2",
+        "display_name": "nanoKONTROL2",
+        "kind": "static",
+        "profile_name": "nanoKONTROL2",
+        "module_shape": None,
+        "created_at": "2026-07-01T00:00:00+00:00",
+        "is_builtin": True,
+    }
+    (tmp_path / filename).write_text(json.dumps(legacy_payload), encoding="utf-8")
+    return legacy_payload
+
+
+def _write_legacy_grid(tmp_path, filename: str = "grid-1.json") -> dict:
+    legacy_payload = {
+        "id": "grid-1",
+        "display_name": "Studio Rig",
+        "kind": "grid",
+        "profile_name": None,
+        "module_shape": ["PBF4", "VSN1"],
+        "created_at": "2026-08-15T09:30:00+00:00",
+        "is_builtin": False,
+    }
+    (tmp_path / filename).write_text(json.dumps(legacy_payload), encoding="utf-8")
+    return legacy_payload
+
+
+def test_legacy_migration_backs_up_the_original_file_before_overwriting(tmp_path) -> None:
+    legacy_payload = _write_legacy_static(tmp_path)
+
+    load_registry(tmp_path)
+
+    backup_path = tmp_path / "nanoKONTROL2.json.pre-phase4.bak"
+    assert backup_path.is_file()
+    assert json.loads(backup_path.read_text(encoding="utf-8")) == legacy_payload
+    # The live file is now in the new shape, not the backed-up legacy shape.
+    live = json.loads((tmp_path / "nanoKONTROL2.json").read_text(encoding="utf-8"))
+    assert "device_class" in live
+    assert "kind" not in live
+
+
+def test_legacy_migration_is_idempotent_across_repeated_loads(tmp_path) -> None:
+    _write_legacy_static(tmp_path)
+
+    first = load_registry(tmp_path)
+    after_first_migration = (tmp_path / "nanoKONTROL2.json").read_text(encoding="utf-8")
+    backup_after_first = (tmp_path / "nanoKONTROL2.json.pre-phase4.bak").read_text(encoding="utf-8")
+
+    second = load_registry(tmp_path)
+    third = load_registry(tmp_path)
+
+    assert first == second == third
+    # Neither the migrated file nor the backup changes on repeated loads.
+    assert (tmp_path / "nanoKONTROL2.json").read_text(encoding="utf-8") == after_first_migration
+    assert (tmp_path / "nanoKONTROL2.json.pre-phase4.bak").read_text(encoding="utf-8") == backup_after_first
+
+
+def test_legacy_migration_preserves_every_field_for_a_static_record(tmp_path) -> None:
+    _write_legacy_static(tmp_path)
+
+    (loaded,) = load_registry(tmp_path)
+    assert loaded.id == "nanoKONTROL2"
+    assert loaded.display_name == "nanoKONTROL2"
+    assert loaded.kind == "static"
+    assert loaded.profile_name == "nanoKONTROL2"
+    assert loaded.module_shape is None
+    assert loaded.created_at == "2026-07-01T00:00:00+00:00"
+    assert loaded.is_builtin is True
+
+
+def test_legacy_migration_preserves_every_field_for_a_grid_record(tmp_path) -> None:
+    _write_legacy_grid(tmp_path)
+
+    (loaded,) = load_registry(tmp_path)
+    assert loaded.id == "grid-1"
+    assert loaded.display_name == "Studio Rig"
+    assert loaded.kind == "grid"
+    assert loaded.profile_name is None
+    assert loaded.module_shape == ("PBF4", "VSN1")
+    assert loaded.created_at == "2026-08-15T09:30:00+00:00"
+    assert loaded.is_builtin is False
+
+
+def test_legacy_migration_does_not_touch_or_back_up_an_unreadable_file(tmp_path) -> None:
+    """Non-destructive on validation failure: a file that is not valid
+    JSON at all (corrupted, truncated) is left completely alone - no
+    backup is created for it, and it is not overwritten, matching
+    load_registry()'s own existing skip-and-log posture for this file."""
+    bad_path = tmp_path / "corrupt.json"
+    bad_path.write_text("{not valid json", encoding="utf-8")
+
+    load_registry(tmp_path)
+
+    assert bad_path.read_text(encoding="utf-8") == "{not valid json"
+    assert not (tmp_path / "corrupt.json.pre-phase4.bak").exists()
+
+
+def test_legacy_migration_does_not_touch_or_back_up_a_file_that_is_not_the_legacy_shape(tmp_path) -> None:
+    """A file that parses as JSON but matches neither the new shape
+    (no `device_class`) nor the recognizable legacy shape (fails
+    `_parse_legacy_payload`'s own required-field checks) is left alone -
+    e.g. a stray, unrelated JSON file a user might have placed in this
+    directory."""
+    unrelated_path = tmp_path / "unrelated.json"
+    unrelated_path.write_text(json.dumps({"not": "a named controller"}), encoding="utf-8")
+
+    load_registry(tmp_path)
+
+    assert json.loads(unrelated_path.read_text(encoding="utf-8")) == {"not": "a named controller"}
+    assert not (tmp_path / "unrelated.json.pre-phase4.bak").exists()
+
+
 def test_many_configurations_may_share_a_hardware_key_without_error(tmp_path) -> None:
     configurations_dir = tmp_path / "configurations"
     shape = ("PBF4", "VSN1")

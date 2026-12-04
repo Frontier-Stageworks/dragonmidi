@@ -23,6 +23,7 @@ from pathlib import Path
 
 from frontier_control_core.persistence.configuration_store import ConfigurationRecord, ConfigurationStore
 from frontier_control_core.persistence.named_controller import CollisionPolicy
+from frontier_control_core.persistence.schema import backup_legacy_file
 
 logger = logging.getLogger(__name__)
 
@@ -33,9 +34,16 @@ _MAX_GROUP_INDEX = 5
 
 def _migrate_legacy_preset_file(configurations_dir: Path, profile_name: str) -> None:
     """One-time, idempotent, in-place upgrade of a pre-Phase-4 flat preset
-    file to the `ConfigurationRecord` envelope shape. A file already in the
-    new shape, or one that is not a recognizable legacy preset shape at
-    all, is left alone."""
+    file to the `ConfigurationRecord` envelope shape. **Non-destructive on
+    validation failure**: a file already in the new shape, or one that is
+    not a recognizable legacy preset shape at all, is left alone — never
+    backed up, never overwritten. **Idempotent**: a file already migrated
+    carries `controller_id` and is skipped on every subsequent call.
+    **Backup before overwrite** (2026-12-04 closeout, `CTLID-SCHEMA-009`):
+    the original file's exact bytes are preserved as a `.pre-phase4.bak`
+    sibling before this function's own call into `store.save()` overwrites
+    the original — the recovery path for a downgrade to a pre-Phase-4
+    build, which cannot parse the new envelope shape at all."""
     path = configurations_dir / f"{profile_name}.json"
     if not path.is_file():
         return
@@ -48,6 +56,7 @@ def _migrate_legacy_preset_file(configurations_dir: Path, profile_name: str) -> 
     if "bank_axes" not in raw and "bank_actions" not in raw:
         return
     payload = {"bank_axes": raw.get("bank_axes", {}), "bank_actions": raw.get("bank_actions", {})}
+    backup_legacy_file(path)
     store = ConfigurationStore(configurations_dir)
     store.save(ConfigurationRecord(controller_id=profile_name, payload=payload), on_collision=CollisionPolicy.OVERWRITE)
 
