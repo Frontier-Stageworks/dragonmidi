@@ -24,18 +24,35 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from frontier_control_core.identity.control_identity import (
+    ControlDescriptor,
+    ControlIdentity,
+    ControlKind,
+    InputSemantics,
+    MidiCcAddress,
+    MidiNoteAddress,
+)
+
 from .capture_session import (
+    DispatchInhibition,
     GuidedCaptureSession,
     GuidedVerifySession,
-    actual_key,
+    VerifyStep,
+    actual_identity,
     build_capture_steps,
-    build_verify_steps,
     save_capture_session,
     save_verify_session,
 )
 from .control_descriptor import build_control_descriptors
 from .mapping_view_model import build_configuration_rows, build_fader_rows
 from .midi_monitor import MidiMonitor, format_channel, format_event_type, format_module, format_number, format_resolved
+
+_CONTROL_TYPE_TO_KIND: dict[str, ControlKind] = {
+    "fader": ControlKind.ABSOLUTE_FADER,
+    "rotary": ControlKind.BOUNDED_POTENTIOMETER,
+    "button": ControlKind.BUTTON,
+    "jog": ControlKind.JOG_WHEEL,
+}
 
 if TYPE_CHECKING:
     from .mapping import MappingEngine
@@ -185,9 +202,77 @@ class MidiMonitorDialog(QDialog):
     def _get_active_controller(self):
         return self._get_mapping_engine().profile
 
-    def _build_descriptors(self):
+    def _build_verify_input(self) -> tuple[list[VerifyStep], dict]:
+        """Builds Guided Verify's step list + address_table from
+        DragonMIDI's own existing, real descriptor list (unchanged;
+        `build_control_descriptors()`), preserving its real labels
+        ("Fader Channel 1", not a generic "cc 0") — NOT via the shared
+        `build_verify_steps()` (Phase 5), which synthesizes a label from
+        `ControlIdentity` alone and has no access to this app's richer
+        label source. Nor via `build_controller_elements()` (Phase 4) —
+        DragonMIDI's own active-controller representations (its local,
+        Mapping-Engine-coupled `ControllerProfile`; `GridRuntimeController`)
+        are flattened, enriched shapes with no `.controls`-shaped field and
+        no retained `GridElements`/`ControllerProfile` of the kind that
+        function requires; building that adapter means reconciling a
+        Mapping-Engine-shaped profile with Phase 4's hardware-fact-only
+        shape, which is Phase 6-adjacent work this phase's own Scope
+        section does not authorize (see docs/llds/shared-diagnostics.md
+        §Application Integration Boundaries). Every descriptor's
+        `value_range`/`semantics` is left unconfirmed — real capability
+        data was never available to this workflow before Phase 5 either,
+        so this is strictly additive, not a capability loss; only identity
+        comparison (today's actual, working behavior) is exercised against
+        real profiles.
+
+        A raw ("cc"/"note") key becomes a real `address_table` entry
+        (DragonMIDI's own identity, unchanged); a Grid-tagged key (e.g.
+        "grid_fader") needs none — `actual_identity()` prefers
+        `entry.resolved`, which Grid's own resolution already populates.
+        """
         engine = self._get_mapping_engine()
-        return build_control_descriptors(build_fader_rows(engine), build_configuration_rows(engine), engine.profile)
+        controller = self._get_active_controller()
+        local_descriptors = build_control_descriptors(build_fader_rows(engine), build_configuration_rows(engine), controller)
+
+        steps: list[VerifyStep] = []
+        address_table: dict[object, ControlIdentity] = {}
+        for d in local_descriptors:
+            msg_type, number = d.key
+            if number is None:
+                continue  # an unconfirmed/synthetic tag with no real identity to compare against yet
+            identity = ControlIdentity(role=msg_type, index=number)
+            expected = ControlDescriptor(
+                identity=identity,
+                kind=_CONTROL_TYPE_TO_KIND.get(d.control_type, ControlKind.BUTTON),
+                semantics=InputSemantics.UNCONFIRMED,
+                value_range=None,
+                has_detent=None,
+                feedback=frozenset(),
+                verified=False,
+            )
+            steps.append(VerifyStep(label=d.label, expected=expected))
+            if msg_type == "cc":
+                address_table[MidiCcAddress(channel=controller.default_channel, number=number)] = identity
+            elif msg_type == "note":
+                address_table[MidiNoteAddress(channel=controller.default_channel, number=number)] = identity
+            # Any other key shape (a Grid logical tag) needs no address_table
+            # entry - actual_identity() resolves it via entry.resolved instead.
+        return steps, address_table
+
+    def _confirm_diagnostic_mode(self) -> bool:
+        """The dispatch-inhibition callback a Guided Capture/Verify session
+        confirms before it starts (DIAG-SAFE-005): forces 'Diagnostic mode'
+        on and fires the existing best-effort WebSocket E-Stop. Always
+        reports success — the actual suppression guarantee is
+        `DiagnosticMonitor.diagnostic_active`, which the session itself
+        sets once this returns `True`; this callback's own E-Stop send is
+        an additional, best-effort precaution layered on top, not the
+        mechanism the guarantee depends on."""
+        self._diagnostic_checkbox.blockSignals(True)
+        self._diagnostic_checkbox.setChecked(True)
+        self._diagnostic_checkbox.blockSignals(False)
+        self._on_enter_diagnostic()
+        return True
 
     def _enter_diagnostic(self) -> None:
         self._monitor.diagnostic_active = True
@@ -223,14 +308,17 @@ class MidiMonitorDialog(QDialog):
         steps = build_capture_steps(controller)
         if not steps:
             return  # Start is disabled in this state; defensive no-op
-        self._guided_session = GuidedCaptureSession(controller.name, steps)
-        # Forces diagnostic mode back on even if the user had unchecked it
-        # before starting - a session's safety guarantee must not depend on
-        # the checkbox's state at the moment Start was clicked.
-        self._diagnostic_checkbox.blockSignals(True)
-        self._diagnostic_checkbox.setChecked(True)
-        self._diagnostic_checkbox.blockSignals(False)
-        self._enter_diagnostic()
+        # The dispatch-inhibition handshake (DIAG-SAFE-005) forces
+        # diagnostic mode on, via _confirm_diagnostic_mode, before the
+        # session is ever constructed into an active state - a session's
+        # safety guarantee must not depend on the checkbox's state at the
+        # moment Start was clicked.
+        self._guided_session = GuidedCaptureSession(
+            self._monitor,
+            controller.name,
+            steps,
+            inhibition=DispatchInhibition(inhibit=self._confirm_diagnostic_mode, restore=lambda: None),
+        )
         self._monitor.on_record = self._guided_session.offer
         self._update_guided_ui()
 
@@ -264,7 +352,11 @@ class MidiMonitorDialog(QDialog):
     def _end_guided_session(self) -> None:
         """Discards any running/finished session in memory - no file is
         written unless Save already ran. Re-enables the diagnostic checkbox
-        and un-registers the monitor's `on_record` hook."""
+        and un-registers the monitor's `on_record` hook. `close()` runs the
+        handshake's own teardown (DIAG-SAFE-008) - idempotent, safe even if
+        the session is already finished."""
+        if self._guided_session is not None:
+            self._guided_session.close()
         self._guided_session = None
         self._monitor.on_record = None
         self._update_guided_ui()
@@ -328,20 +420,20 @@ class MidiMonitorDialog(QDialog):
         """@spec MON-VERIFY-001, MON-VERIFY-002, MON-VERIFY-003, MON-VERIFY-010"""
         if self._guided_session is not None:
             return  # mutual exclusion - Start is disabled in this state; defensive no-op
-        descriptors = self._build_descriptors()
-        steps = build_verify_steps(descriptors)
+        steps, address_table = self._build_verify_input()
         if not steps:
             return
-        self._verify_session = GuidedVerifySession(self._get_active_controller().name, steps)
-        # Same safety guarantee as Guided Capture's Start - forces diagnostic
-        # mode back on regardless of the checkbox's state at this moment.
-        # More load-bearing here: Guided Verify's step list includes every
+        # Same handshake as Guided Capture's Start (DIAG-SAFE-005) - more
+        # load-bearing here, since Guided Verify's step list includes every
         # real, dispatch-capable control (faders, knobs, mutes, solos,
         # transport), not just inert stubs.
-        self._diagnostic_checkbox.blockSignals(True)
-        self._diagnostic_checkbox.setChecked(True)
-        self._diagnostic_checkbox.blockSignals(False)
-        self._enter_diagnostic()
+        self._verify_session = GuidedVerifySession(
+            self._monitor,
+            self._get_active_controller().name,
+            steps,
+            address_table,
+            inhibition=DispatchInhibition(inhibit=self._confirm_diagnostic_mode, restore=lambda: None),
+        )
         self._monitor.on_record = self._verify_session.offer
         self._verify_log.clear()
         self._update_verify_ui()
@@ -379,6 +471,8 @@ class MidiMonitorDialog(QDialog):
         self._end_verify_session()
 
     def _end_verify_session(self) -> None:
+        if self._verify_session is not None:
+            self._verify_session.close()
         self._verify_session = None
         self._monitor.on_record = None
         self._update_verify_ui()
@@ -388,14 +482,15 @@ class MidiMonitorDialog(QDialog):
         shared by the auto-pass path in `_update_verify_ui()` and the
         explicit Next-after-failure path above."""
         raw = entry.raw
-        actual = actual_key(entry)
-        passed = actual == step.expected_key
+        identity = actual_identity(entry, self._verify_session.address_table)
+        passed = identity == step.expected.identity
         mark = "✓" if passed else "✗"
         detail = f"{format_event_type(raw)} {format_channel(raw.channel)} #{format_number(raw.number)}"
         if passed:
             self._verify_log.appendPlainText(f"{mark} {step.label} — {detail}")
         else:
-            self._verify_log.appendPlainText(f"{mark} {step.label} — expected {step.expected_key}, got {format_resolved(actual)} ({detail})")
+            actual_text = f"{identity.role} {identity.index}" if identity is not None else "unresolved"
+            self._verify_log.appendPlainText(f"{mark} {step.label} — expected {step.label}, got {actual_text} ({detail})")
 
     def _update_verify_ui(self) -> None:
         session = self._verify_session
@@ -415,8 +510,8 @@ class MidiMonitorDialog(QDialog):
                 self._verify_start_button.setEnabled(False)
                 self._verify_status_label.setText("Guided Capture is running.")
             else:
-                descriptors = self._build_descriptors()
-                has_steps = len(descriptors) > 0
+                steps, _ = self._build_verify_input()
+                has_steps = len(steps) > 0
                 self._verify_start_button.setEnabled(has_steps)
                 self._verify_status_label.setText("" if has_steps else "No known controls for this profile.")
             self._verify_pending_label.setText("")
@@ -430,8 +525,8 @@ class MidiMonitorDialog(QDialog):
         self._verify_cancel_button.setEnabled(True)
 
         if session.finished:
-            passed = sum(1 for r in session.results if r.passed)
-            failed = sum(1 for r in session.results if not r.passed)
+            passed = sum(1 for r in session.results if r.overall_passed)
+            failed = sum(1 for r in session.results if not r.overall_passed)
             self._verify_status_label.setText(f"Finished: {passed} passed, {failed} failed.")
             self._verify_pending_label.setText("")
             self._verify_retry_button.setEnabled(False)
@@ -452,7 +547,7 @@ class MidiMonitorDialog(QDialog):
             # above, on this same call.
             raw = pending.raw
             self._verify_pending_label.setText(
-                f"✗ Mismatch — expected {step.expected_key}, got {format_event_type(raw)} {format_channel(raw.channel)} #{format_number(raw.number)}"
+                f"✗ Mismatch — expected {step.label}, got {format_event_type(raw)} {format_channel(raw.channel)} #{format_number(raw.number)}"
             )
             self._verify_retry_button.setEnabled(True)
             self._verify_next_button.setEnabled(True)

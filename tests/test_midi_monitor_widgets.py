@@ -20,6 +20,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
+from frontier_control_core.identity.control_identity import ControlIdentity  # noqa: E402
+
 from dragonmidi.events import MidiEvent  # noqa: E402
 from dragonmidi.mapping import NANOKONTROL2_PROFILE, MappingEngine  # noqa: E402
 from dragonmidi.midi_monitor import MidiMonitor  # noqa: E402
@@ -247,7 +249,7 @@ def test_verify_start_builds_steps_from_the_real_descriptor_list() -> None:
     assert dialog._verify_session is not None
     assert dialog._verify_session.total_steps > 0
     assert dialog._verify_session.current_step.label == "Fader Channel 1"
-    assert dialog._verify_session.current_step.expected_key == ("cc", 0)
+    assert dialog._verify_session.current_step.expected.identity == ControlIdentity(role="cc", index=0)
 
 
 # @spec MON-VERIFY-009, MON-VERIFY-010
@@ -274,7 +276,7 @@ def test_verify_auto_advances_and_logs_on_a_correct_move() -> None:
 
     assert dialog._verify_session.current_step != first_step
     assert len(dialog._verify_session.results) == 1
-    assert dialog._verify_session.results[0].passed is True
+    assert dialog._verify_session.results[0].overall_passed is True
     assert "✓" in dialog._verify_log.toPlainText()
 
 
@@ -317,7 +319,7 @@ def test_verify_next_accepts_the_failure_and_advances() -> None:
     dialog._on_verify_next_clicked()
 
     assert len(dialog._verify_session.results) == 1
-    assert dialog._verify_session.results[0].passed is False
+    assert dialog._verify_session.results[0].overall_passed is False
     assert dialog._verify_session.current_step != step_before
     assert "✗" in dialog._verify_log.toPlainText()
 
@@ -347,8 +349,10 @@ def test_verify_finishing_shows_a_summary_and_enables_save_then_save_ends_the_se
     # fallback) to whatever the current step's expected key already is -
     # this test only needs "finished", not a mix of pass/fail.
     for _ in range(total):
-        key = dialog._verify_session.current_step.expected_key
-        raw = MidiEvent(type=key[0], channel=15, number=key[1], raw_value=64, normalized=64 / 127, is_press=False, is_release=False)
+        identity = dialog._verify_session.current_step.expected.identity
+        raw = MidiEvent(
+            type=identity.role, channel=15, number=identity.index, raw_value=64, normalized=64 / 127, is_press=False, is_release=False
+        )
         monitor.record(raw, device_name=None, resolved=None, module=None)
         dialog.refresh()
 

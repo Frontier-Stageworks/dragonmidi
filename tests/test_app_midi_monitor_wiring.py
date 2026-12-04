@@ -34,6 +34,8 @@ import pytest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import dragonmidi.app as appmod  # noqa: E402
+from frontier_control_core.identity.control_identity import ControlIdentity  # noqa: E402
+
 from dragonmidi.events import MidiEvent, WebSocketCommand  # noqa: E402
 from dragonmidi.grid_controller import Ready, build_grid_controller  # noqa: E402
 from dragonmidi.grid_modules import ModuleType  # noqa: E402
@@ -307,12 +309,16 @@ def test_guided_capture_end_to_end_against_the_real_nanokontrol2_profile_and_sav
     report = json.loads(saved_files[0].read_text())
     assert report["profile_name"] == "nanoKONTROL2"
     assert len(report["results"]) == 9  # 8 Record + Set Marker
-    assert report["results"][0] == {
-        "label": "Record 1",
-        "skipped": False,
-        "raw": {"type": "cc", "channel": channel, "number": 34, "raw_value": 127},
-        "device_name": None,
-    }
+    first_result = report["results"][0]
+    assert first_result["label"] == "Record 1"
+    assert first_result["skipped"] is False
+    assert first_result["raw"] == {"type": "cc", "channel": channel, "number": 34, "raw_value": 127}
+    assert first_result["device_name"] is None
+    # A single sample can never classify observed semantics/range confidently
+    # (DIAG-CAP-006/010) - this phase's new, additive fields on the report.
+    assert first_result["observed_semantics"] in (None, "unconfirmed")
+    assert first_result["requires_operator_confirmation"] is True
+    assert first_result["ambiguous_candidates"] == []
     assert report["results"][1]["skipped"] is True
 
 
@@ -373,13 +379,13 @@ def test_guided_verify_end_to_end_against_real_dispatch_pass_and_fail(window, tm
         assert dialog._verify_session is not None
         first_step = dialog._verify_session.current_step
         assert first_step.label == "Fader Channel 1"
-        assert first_step.expected_key == ("cc", 0)
+        assert first_step.expected.identity == ControlIdentity(role="cc", index=0)
 
         # Correct move: real CC 0 on the Studio's channel, through the real dispatch path.
         window._process_midi_event(_fader_cc_event(0, channel=15))
         dialog.refresh()
         assert len(dialog._verify_session.results) == 1
-        assert dialog._verify_session.results[0].passed is True
+        assert dialog._verify_session.results[0].overall_passed is True
         assert dialog._verify_session.current_step.label == "Fader Channel 2"
 
         # Incorrect move: pressing CC 5 (Fader 6) while Fader 2 (CC 1) is expected.
@@ -393,7 +399,7 @@ def test_guided_verify_end_to_end_against_real_dispatch_pass_and_fail(window, tm
         dialog.refresh()
         dialog._on_verify_next_clicked()  # accept the mismatch and move on
         assert len(dialog._verify_session.results) == 2
-        assert dialog._verify_session.results[1].passed is False
+        assert dialog._verify_session.results[1].overall_passed is False
 
         assert osc_sent == []  # nothing dispatched for real throughout - diagnostic mode held the whole time
     finally:
@@ -419,10 +425,11 @@ def test_guided_verify_disabled_during_a_guided_capture_session(window) -> None:
 
 
 def test_guided_verify_against_real_grid_runtime_resolves_correctly(window) -> None:
-    """Grid's step expected_key is a logical key (e.g. ("grid_fader", 1)), not
-    a raw CC - verifying it means comparing against the resolved identity
-    GridRuntimeController's own address_table produces for the real raw CC a
-    physical fader sends, not the raw CC itself (which changes with topology)."""
+    """Grid's step expected identity is a logical key (e.g. ("grid_fader", 1)),
+    not a raw CC - verifying it means comparing against the resolved
+    identity Grid's own resolution produces for the real raw CC a physical
+    fader sends (entry.resolved, which actual_identity() prefers), not the
+    raw CC itself (which changes with topology)."""
     controller = _install_real_grid_controller(window, _pbf4(0))
     dialog = window._midi_monitor_dialog
     dialog.show()
@@ -430,7 +437,7 @@ def test_guided_verify_against_real_grid_runtime_resolves_correctly(window) -> N
     dialog._on_verify_start_clicked()
     assert dialog._verify_session is not None
     first_step = dialog._verify_session.current_step
-    assert first_step.expected_key[0] == "grid_fader"
+    assert first_step.expected.identity.role == "grid_fader"
 
     # Fader element index 4 at x=0 -> cc number (32+0*16+4)%128 = 36 (matches
     # test_grid_resolution.py's own derivation) - the real raw CC for Grid Fader 1.
@@ -439,8 +446,8 @@ def test_guided_verify_against_real_grid_runtime_resolves_correctly(window) -> N
 
     assert len(dialog._verify_session.results) == 1
     result = dialog._verify_session.results[0]
-    assert result.passed is True
-    assert result.actual_key == ("grid_fader", 1)
+    assert result.identity_passed is True
+    assert result.overall_passed is True
 
     # An unrelated raw CC that doesn't resolve to anything - must fail, never guess.
     window._process_midi_event(_fader_cc_event(99))
